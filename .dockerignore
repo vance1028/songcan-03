@@ -1,0 +1,8 @@
+.git
+.gitignore
+.gitattributes
+/songcan
+/songcan.exe
+*.exe
+*.test
+*.out

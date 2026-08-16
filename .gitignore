@@ -1,0 +1,5 @@
+/songcan
+/songcan.exe
+*.exe
+*.test
+*.out
