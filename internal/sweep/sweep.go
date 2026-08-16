@@ -1,7 +1,12 @@
 // Package sweep looks over every trading zone at once and reports what the board
 // can carry there.
 //
-// One goroutine per zone keeps a busy lunchtime sweep quick.
+// One goroutine per zone keeps a busy lunchtime sweep quick. Each goroutine works
+// out its own zone's figures on its own stack, which is safe, and then has to get
+// them back to the caller. Go maps are not safe for two goroutines to write at the
+// same time — the runtime notices and stops the whole process rather than let the
+// map rot — so the findings come back over a channel and one goroutine, the
+// caller's, is the only one that ever writes the tallies.
 package sweep
 
 import (
@@ -85,6 +90,8 @@ func CurveKey(zoneID string, hour int) string {
 }
 
 // Run looks over every zone at once.
+//
+// The goroutines only report; the tallies are written here, on one goroutine.
 func (s *Service) Run(operator string) (Round, error) {
 	if operator == "" {
 		return Round{}, errs.New(errs.CodeNoOperator, "sweep: say who is looking")
@@ -93,32 +100,37 @@ func (s *Service) Run(operator string) (Round, error) {
 	zones := s.store.ListZones()
 	now := s.store.Now()
 
-	round := Round{
-		WaitingByZone:   map[string]int{},
-		RoomByZone:      map[string]int{},
-		CurveByZoneHour: map[string]int{},
-	}
+	found := make(chan Finding, len(zones))
 	var wg sync.WaitGroup
 	for _, zone := range zones {
 		wg.Add(1)
 		go func(zone model.Zone) {
 			defer wg.Done()
-			finding := s.look(zone, now)
-			round.Zones = append(round.Zones, finding)
-			round.WaitingByZone[finding.ZoneID] = finding.Waiting
-			round.RoomByZone[finding.ZoneID] = finding.Room
-			for hour, orders := range finding.Hours {
-				round.CurveByZoneHour[CurveKey(finding.ZoneID, hour)] = orders
-			}
-			round.Waiting += finding.Waiting
-			round.Late += finding.Late
-			round.Room += finding.Room
-			if finding.Short {
-				round.ShortZones++
-			}
+			found <- s.look(zone, now)
 		}(zone)
 	}
 	wg.Wait()
+	close(found)
+
+	round := Round{
+		WaitingByZone:   map[string]int{},
+		RoomByZone:      map[string]int{},
+		CurveByZoneHour: map[string]int{},
+	}
+	for finding := range found {
+		round.Zones = append(round.Zones, finding)
+		round.WaitingByZone[finding.ZoneID] = finding.Waiting
+		round.RoomByZone[finding.ZoneID] = finding.Room
+		for hour, orders := range finding.Hours {
+			round.CurveByZoneHour[CurveKey(finding.ZoneID, hour)] = orders
+		}
+		round.Waiting += finding.Waiting
+		round.Late += finding.Late
+		round.Room += finding.Room
+		if finding.Short {
+			round.ShortZones++
+		}
+	}
 
 	byIndex := map[string]int{}
 	for _, zone := range zones {
